@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NoteS</title>
+<meta name="claude:search" content="A minimal Konva.js test page. It shows a single red rectangle in the middle of a light off-white full-window canvas, used to check that Konva renders. No grid, panning or zooming yet.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #f8f9fa;
+  }
+  #container {
+    width: 100vw;
+    height: 100vh;
+    background: #f8f9fa;
+  }
+  #error {
+    position: fixed;
+    top: 16px;
+    left: 16px;
+    font: 16px sans-serif;
+    color: #b00020;
+  }
+</style>
+</head>
+<body>
+<div id="container"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/konva@9.3.6/konva.min.js"></script>
+<script>
+  if (typeof Konva === 'undefined') {
+    // Konva did not load: say so on the page instead of showing a blank screen.
+    var msg = document.createElement('div');
+    msg.id = 'error';
+    msg.textContent = 'Konva failed to load from jsDelivr.';
+    document.body.appendChild(msg);
+  } else {
+    var width = window.innerWidth;
+    var height = window.innerHeight;
+
+    var stage = new Konva.Stage({
+      container: 'container',
+      width: width,
+      height: height
+    });
+
+    var layer = new Konva.Layer();
+    stage.add(layer);
+
+    var rect = new Konva.Rect({
+      x: width / 2 - 150,
+      y: height / 2 - 100,
+      width: 300,
+      height: 200,
+      fill: 'red'
+    });
+    layer.add(rect);
+  }
+</script>
+</body>
+</html>
