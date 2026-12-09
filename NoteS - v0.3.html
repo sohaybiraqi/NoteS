@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NoteS</title>
+<meta name="claude:search" content="A light off-white full-window canvas with a gray dot grid and a red test rectangle in the middle. Hold Space and drag to pan, drag without Space to draw a selection box, and use the mouse wheel to zoom; the grid moves and scales with the view. An Export Board button in the top-left saves the board as a JSON file.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #f8f9fa;
+  }
+  #container {
+    width: 100vw;
+    height: 100vh;
+    background: #f8f9fa;
+  }
+  #error {
+    position: fixed;
+    top: 16px;
+    left: 16px;
+    font: 16px sans-serif;
+    color: #b00020;
+  }
+  #export-bar {
+    position: fixed;
+    top: max(16px, env(safe-area-inset-top, 0px));
+    left: 16px;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  #export-btn {
+    background: #ffffff;
+    color: #1f2937;
+    border: 1px solid #d1d5db;
+    border-radius: 8px;
+    padding: 8px 14px;
+    font: 500 14px/1 inherit;
+    font-family: inherit;
+    cursor: pointer;
+  }
+  #export-btn:hover { background: #f3f4f6; }
+  #export-btn:focus-visible { outline: 2px solid #1c7ed6; outline-offset: 2px; }
+  #export-status {
+    font-size: 13px;
+    color: #4b5563;
+  }
+</style>
+</head>
+<body>
+<div id="container"></div>
+
+<div id="export-bar">
+  <button id="export-btn" type="button">Export Board</button>
+  <span id="export-status" role="status"></span>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/konva@9.3.6/konva.min.js"></script>
+<script>
+  if (typeof Konva === 'undefined') {
+    // Konva did not load: say so on the page instead of showing a blank screen.
+    var msg = document.createElement('div');
+    msg.id = 'error';
+    msg.textContent = 'Konva failed to load from jsDelivr.';
+    document.body.appendChild(msg);
+  } else {
+    var width = window.innerWidth;
+    var height = window.innerHeight;
+
+    var stage = new Konva.Stage({
+      container: 'container',
+      width: width,
+      height: height,
+      draggable: false // panning is enabled only while Space is held
+    });
+
+    // Grid layer first, so it sits behind the red rectangle's layer.
+    var gridLayer = new Konva.Layer({ listening: false });
+    stage.add(gridLayer);
+
+    var layer = new Konva.Layer();
+    stage.add(layer);
+
+    // Overlay layer on top for the selection marquee.
+    var overlayLayer = new Konva.Layer({ listening: false });
+    stage.add(overlayLayer);
+
+    var GRID = 24;           // base dot spacing in canvas units
+    var MIN_SCREEN_GAP = 14; // finest dots never get tighter than this on screen
+    var DOT_COLOR = '#d1d5db';
+
+    function clamp01(v) { return Math.min(1, Math.max(0, v)); }
+
+    // Drawn in canvas coordinates, so it pans and zooms with the stage.
+    // Three spacings (each 5x the last) fade in and out as you zoom.
+    var grid = new Konva.Shape({
+      listening: false,
+      sceneFunc: function (context) {
+        var c = context._context;
+        var s = stage.scaleX();
+        var left = -stage.x() / s;
+        var top = -stage.y() / s;
+        var right = left + stage.width() / s;
+        var bottom = top + stage.height() / s;
+        var n0 = Math.ceil(Math.log(MIN_SCREEN_GAP / (GRID * s)) / Math.log(5));
+
+        c.fillStyle = DOT_COLOR;
+        for (var i = -1; i <= 1; i++) {
+          var step = GRID * Math.pow(5, n0 + i);
+          var alpha = clamp01((step * s - 6) / 10);
+          if (alpha < 0.02) continue;
+
+          var r = (1.2 + 0.4 * (i + 1)) / s; // dot radius stays constant on screen
+          var x0 = Math.floor(left / step) * step;
+          var y0 = Math.floor(top / step) * step;
+
+          c.globalAlpha = alpha;
+          c.beginPath();
+          for (var x = x0; x <= right; x += step) {
+            for (var y = y0; y <= bottom; y += step) {
+              c.moveTo(x + r, y);
+              c.arc(x, y, r, 0, Math.PI * 2);
+            }
+          }
+          c.fill();
+        }
+        c.globalAlpha = 1;
+      }
+    });
+    gridLayer.add(grid);
+
+    var rect = new Konva.Rect({
+      x: width / 2 - 150,
+      y: height / 2 - 100,
+      width: 300,
+      height: 200,
+      fill: 'red',
+      strokeWidth: 4,
+      strokeScaleEnabled: false
+    });
+    layer.add(rect);
+
+    var container = document.getElementById('container');
+    container.style.cursor = 'default';
+
+    // ---- Panning: only while Space is held ----
+    var spaceDown = false;
+
+    window.addEventListener('keydown', function (e) {
+      if (e.code !== 'Space') return;
+      e.preventDefault();
+      if (spaceDown) return;
+      spaceDown = true;
+      stage.draggable(true);
+      container.style.cursor = 'grab';
+    });
+
+    function releaseSpace() {
+      if (!spaceDown) return;
+      spaceDown = false;
+      stage.stopDrag();
+      stage.draggable(false);
+      container.style.cursor = 'default';
+    }
+    window.addEventListener('keyup', function (e) {
+      if (e.code === 'Space') releaseSpace();
+    });
+    window.addEventListener('blur', releaseSpace);
+
+    // Redraw the grid whenever the view changes.
+    stage.on('dragmove', function () { gridLayer.batchDraw(); });
+    stage.on('dragstart', function () { container.style.cursor = 'grabbing'; });
+    stage.on('dragend', function () {
+      container.style.cursor = spaceDown ? 'grab' : 'default';
+    });
+
+    // ---- Selection marquee: drag without Space ----
+    var marquee = new Konva.Rect({
+      visible: false,
+      fill: 'rgba(28, 126, 214, 0.15)',
+      stroke: '#1c7ed6',
+      strokeWidth: 1,
+      strokeScaleEnabled: false,
+      listening: false
+    });
+    overlayLayer.add(marquee);
+
+    var selecting = false;
+    var startPt = null;
+    var lastPt = null;
+    var selected = [];
+
+    function toWorld(p) {
+      var s = stage.scaleX();
+      return { x: (p.x - stage.x()) / s, y: (p.y - stage.y()) / s };
+    }
+
+    function setSelection(nodes) {
+      selected.forEach(function (n) { n.stroke(''); });
+      selected = nodes;
+      selected.forEach(function (n) { n.stroke('#1c7ed6'); });
+      layer.batchDraw();
+    }
+
+    stage.on('mousedown touchstart', function (e) {
+      if (spaceDown) return;
+      if (e.evt.button !== undefined && e.evt.button !== 0) return; // left button only
+      var p = stage.getPointerPosition();
+      if (!p) return;
+      selecting = true;
+      startPt = p;
+      lastPt = p;
+    });
+
+    stage.on('mousemove touchmove', function () {
+      if (!selecting) return;
+      var p = stage.getPointerPosition();
+      if (!p) return;
+      lastPt = p;
+      var a = toWorld(startPt);
+      var b = toWorld(p);
+      marquee.setAttrs({
+        x: Math.min(a.x, b.x),
+        y: Math.min(a.y, b.y),
+        width: Math.abs(b.x - a.x),
+        height: Math.abs(b.y - a.y),
+        visible: true
+      });
+      overlayLayer.batchDraw();
+    });
+
+    function endSelect() {
+      if (!selecting) return;
+      selecting = false;
+      marquee.visible(false);
+      overlayLayer.batchDraw();
+
+      var dx = lastPt.x - startPt.x;
+      var dy = lastPt.y - startPt.y;
+      var hits;
+      if (Math.abs(dx) < 3 && Math.abs(dy) < 3) {
+        // A plain click: select the shape under the cursor, or clear.
+        var hit = stage.getIntersection(startPt);
+        hits = hit && hit.getLayer() === layer ? [hit] : [];
+      } else {
+        // A drag: select every shape the marquee touches (screen coordinates).
+        var box = {
+          x: Math.min(startPt.x, lastPt.x),
+          y: Math.min(startPt.y, lastPt.y),
+          width: Math.abs(dx),
+          height: Math.abs(dy)
+        };
+        hits = layer.getChildren().filter(function (n) {
+          return Konva.Util.haveIntersection(box, n.getClientRect());
+        });
+      }
+      setSelection(hits);
+    }
+    window.addEventListener('mouseup', endSelect);
+    window.addEventListener('touchend', endSelect);
+
+    // Wheel zoom toward the cursor.
+    stage.on('wheel', function (e) {
+      e.evt.preventDefault();
+      var oldScale = stage.scaleX();
+      var pointer = stage.getPointerPosition();
+      if (!pointer) return;
+
+      var anchor = {
+        x: (pointer.x - stage.x()) / oldScale,
+        y: (pointer.y - stage.y()) / oldScale
+      };
+      // Smooth zoom: the change scales with how far the wheel/trackpad moved.
+      const scaleBy = Math.exp(-e.evt.deltaY * 0.001);
+      let newScale = oldScale * scaleBy;
+      newScale = Math.min(3, Math.max(0.1, newScale));
+
+      stage.scale({ x: newScale, y: newScale });
+      stage.position({
+        x: pointer.x - anchor.x * newScale,
+        y: pointer.y - anchor.y * newScale
+      });
+      gridLayer.batchDraw();
+    });
+
+    window.addEventListener('resize', function () {
+      stage.width(window.innerWidth);
+      stage.height(window.innerHeight);
+      gridLayer.batchDraw();
+    });
+
+    // ---- Export Board: save stage.toJSON() as NoteS-Board.json ----
+    var exportBtn = document.getElementById('export-btn');
+    var exportStatus = document.getElementById('export-status');
+    var statusTimer = null;
+    var downloadsApi; // undefined = still loading, null = unavailable
+
+    function showStatus(text) {
+      exportStatus.textContent = text;
+      clearTimeout(statusTimer);
+      statusTimer = setTimeout(function () { exportStatus.textContent = ''; }, 3500);
+    }
+
+    if (window.claude && window.claude.use) {
+      window.claude.use('downloads').then(
+        function (d) { downloadsApi = d; },
+        function () { downloadsApi = null; }
+      );
+    } else {
+      downloadsApi = null;
+    }
+
+    exportBtn.addEventListener('click', async function () {
+      exportBtn.blur();
+      if (downloadsApi === undefined) {
+        try { downloadsApi = await window.claude.use('downloads'); }
+        catch (err) { downloadsApi = null; }
+      }
+      if (!downloadsApi) {
+        showStatus('Downloads are not available in this view.');
+        return;
+      }
+      try {
+        await downloadsApi.save({ filename: 'NoteS-Board.json', data: stage.toJSON() });
+        showStatus('Board exported.');
+      } catch (err) {
+        showStatus(err && err.code === 'declined' ? 'Export cancelled.' : 'Export failed.');
+      }
+    });
+  }
+</script>
+</body>
+</html>
