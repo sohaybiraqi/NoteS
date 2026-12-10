@@ -1,0 +1,642 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NoteS</title>
+<meta name="claude:search" content="A light off-white full-window canvas with a gray dot grid. An Add Note button creates white draggable note cards that can be double-clicked to edit and deleted with the Delete or Backspace key, and the board autosaves in the browser. Hold Space and drag to pan, drag without Space to draw a selection box, and use the mouse wheel to zoom; the grid moves and scales with the view. Export Board and Import Board buttons in the top-left save the board as a JSON file and load it back.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #f8f9fa;
+  }
+  #container {
+    width: 100vw;
+    height: 100vh;
+    background: #f8f9fa;
+  }
+  #error {
+    position: fixed;
+    top: 16px;
+    left: 16px;
+    font: 16px sans-serif;
+    color: #b00020;
+  }
+  #export-bar {
+    position: fixed;
+    top: max(16px, env(safe-area-inset-top, 0px));
+    left: 16px;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  #add-note-btn, #export-btn, #import-btn {
+    background: #ffffff;
+    color: #1f2937;
+    border: 1px solid #d1d5db;
+    border-radius: 8px;
+    padding: 8px 14px;
+    font: 500 14px/1 inherit;
+    font-family: inherit;
+    cursor: pointer;
+  }
+  #add-note-btn:hover, #export-btn:hover, #import-btn:hover { background: #f3f4f6; }
+  #add-note-btn:focus-visible, #export-btn:focus-visible, #import-btn:focus-visible { outline: 2px solid #1c7ed6; outline-offset: 2px; }
+  #export-status {
+    font-size: 13px;
+    color: #4b5563;
+  }
+  #export-status.error { color: #b00020; }
+  #note-editor {
+    position: fixed;
+    z-index: 5;
+    margin: 0;
+    padding: 0;
+    border: none;
+    outline: none;
+    resize: none;
+    overflow: hidden;
+    background: transparent;
+    color: #1f2937;
+    line-height: 1.4;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+</style>
+</head>
+<body>
+<div id="container"></div>
+
+<div id="export-bar">
+  <button id="add-note-btn" type="button">Add Note</button>
+  <button id="export-btn" type="button">Export Board</button>
+  <button id="import-btn" type="button">Import Board</button>
+  <input id="import-input" type="file" accept=".json,application/json" hidden>
+  <span id="export-status" role="status"></span>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/konva@9.3.6/konva.min.js"></script>
+<script>
+  if (typeof Konva === 'undefined') {
+    // Konva did not load: say so on the page instead of showing a blank screen.
+    var msg = document.createElement('div');
+    msg.id = 'error';
+    msg.textContent = 'Konva failed to load from jsDelivr.';
+    document.body.appendChild(msg);
+  } else {
+    var width = window.innerWidth;
+    var height = window.innerHeight;
+
+    var stage = new Konva.Stage({
+      container: 'container',
+      width: width,
+      height: height,
+      draggable: false // panning is enabled only while Space is held
+    });
+
+    // Grid layer first, so it sits behind the red rectangle's layer.
+    var gridLayer = new Konva.Layer({ listening: false });
+    stage.add(gridLayer);
+
+    var layer = new Konva.Layer({ id: 'content' });
+    stage.add(layer);
+
+    // Overlay layer on top for the selection marquee.
+    var overlayLayer = new Konva.Layer({ listening: false });
+    stage.add(overlayLayer);
+
+    var GRID = 24;           // base dot spacing in canvas units
+    var MIN_SCREEN_GAP = 14; // finest dots never get tighter than this on screen
+    var DOT_COLOR = '#d1d5db';
+
+    function clamp01(v) { return Math.min(1, Math.max(0, v)); }
+
+    // Drawn in canvas coordinates, so it pans and zooms with the stage.
+    // Three spacings (each 5x the last) fade in and out as you zoom.
+    var grid = new Konva.Shape({
+      listening: false,
+      sceneFunc: function (context) {
+        var c = context._context;
+        var s = stage.scaleX();
+        var left = -stage.x() / s;
+        var top = -stage.y() / s;
+        var right = left + stage.width() / s;
+        var bottom = top + stage.height() / s;
+        var n0 = Math.ceil(Math.log(MIN_SCREEN_GAP / (GRID * s)) / Math.log(5));
+
+        c.fillStyle = DOT_COLOR;
+        for (var i = -1; i <= 1; i++) {
+          var step = GRID * Math.pow(5, n0 + i);
+          var alpha = clamp01((step * s - 6) / 10);
+          if (alpha < 0.02) continue;
+
+          var r = (1.2 + 0.4 * (i + 1)) / s; // dot radius stays constant on screen
+          var x0 = Math.floor(left / step) * step;
+          var y0 = Math.floor(top / step) * step;
+
+          c.globalAlpha = alpha;
+          c.beginPath();
+          for (var x = x0; x <= right; x += step) {
+            for (var y = y0; y <= bottom; y += step) {
+              c.moveTo(x + r, y);
+              c.arc(x, y, r, 0, Math.PI * 2);
+            }
+          }
+          c.fill();
+        }
+        c.globalAlpha = 1;
+      }
+    });
+    gridLayer.add(grid);
+
+
+    var container = document.getElementById('container');
+    container.style.cursor = 'default';
+
+    // ---- Panning: only while Space is held ----
+    var spaceDown = false;
+
+    window.addEventListener('keydown', function (e) {
+      if (e.code !== 'Space') return;
+      if (editing) return; // typing a space inside a note
+      e.preventDefault();
+      if (spaceDown) return;
+      spaceDown = true;
+      stage.draggable(true);
+      setNotesDraggable(false); // Space means pan, even over a note
+      container.style.cursor = 'grab';
+    });
+
+    function releaseSpace() {
+      if (!spaceDown) return;
+      spaceDown = false;
+      stage.stopDrag();
+      stage.draggable(false);
+      setNotesDraggable(true);
+      container.style.cursor = 'default';
+    }
+    window.addEventListener('keyup', function (e) {
+      if (e.code === 'Space') releaseSpace();
+    });
+    window.addEventListener('blur', releaseSpace);
+
+    // Redraw the grid whenever the view changes.
+    stage.on('dragmove', function (e) { if (e.target === stage) gridLayer.batchDraw(); });
+    stage.on('dragstart', function () { container.style.cursor = 'grabbing'; });
+    stage.on('dragend', function () {
+      container.style.cursor = spaceDown ? 'grab' : 'default';
+    });
+
+    // ---- Selection marquee: drag without Space ----
+    var marquee = new Konva.Rect({
+      visible: false,
+      fill: 'rgba(28, 126, 214, 0.15)',
+      stroke: '#1c7ed6',
+      strokeWidth: 1,
+      strokeScaleEnabled: false,
+      listening: false
+    });
+    overlayLayer.add(marquee);
+
+    var selecting = false;
+    var startPt = null;
+    var lastPt = null;
+    var selected = [];
+
+    function toWorld(p) {
+      var s = stage.scaleX();
+      return { x: (p.x - stage.x()) / s, y: (p.y - stage.y()) / s };
+    }
+
+    function setSelection(nodes) {
+      selected.forEach(function (n) { highlight(n, false); });
+      selected = nodes;
+      selected.forEach(function (n) { highlight(n, true); });
+      layer.batchDraw();
+    }
+
+    stage.on('mousedown touchstart', function (e) {
+      if (spaceDown) return;
+      if (e.evt.button !== undefined && e.evt.button !== 0) return; // left button only
+      if (e.target !== stage) {
+        // Pressed on a note: select it (dragging moves it). No marquee.
+        var pressed = e.target.findAncestor('.note', true);
+        if (pressed) setSelection([pressed]);
+        return;
+      }
+      var p = stage.getPointerPosition();
+      if (!p) return;
+      selecting = true;
+      startPt = p;
+      lastPt = p;
+    });
+
+    stage.on('mousemove touchmove', function () {
+      if (!selecting) return;
+      var p = stage.getPointerPosition();
+      if (!p) return;
+      lastPt = p;
+      var a = toWorld(startPt);
+      var b = toWorld(p);
+      marquee.setAttrs({
+        x: Math.min(a.x, b.x),
+        y: Math.min(a.y, b.y),
+        width: Math.abs(b.x - a.x),
+        height: Math.abs(b.y - a.y),
+        visible: true
+      });
+      overlayLayer.batchDraw();
+    });
+
+    function endSelect() {
+      if (!selecting) return;
+      selecting = false;
+      marquee.visible(false);
+      overlayLayer.batchDraw();
+
+      var dx = lastPt.x - startPt.x;
+      var dy = lastPt.y - startPt.y;
+      var hits;
+      if (Math.abs(dx) < 3 && Math.abs(dy) < 3) {
+        // A plain click: select the shape under the cursor, or clear.
+        var hit = stage.getIntersection(startPt);
+        var hitNode = hit && hit.getLayer() === layer ? (hit.findAncestor('.note', true) || hit) : null;
+        hits = hitNode ? [hitNode] : [];
+      } else {
+        // A drag: select every shape the marquee touches (screen coordinates).
+        var box = {
+          x: Math.min(startPt.x, lastPt.x),
+          y: Math.min(startPt.y, lastPt.y),
+          width: Math.abs(dx),
+          height: Math.abs(dy)
+        };
+        hits = layer.getChildren().filter(function (n) {
+          return Konva.Util.haveIntersection(box, n.getClientRect());
+        });
+      }
+      setSelection(hits);
+    }
+    window.addEventListener('mouseup', endSelect);
+    window.addEventListener('touchend', endSelect);
+
+    // Wheel zoom toward the cursor.
+    stage.on('wheel', function (e) {
+      e.evt.preventDefault();
+      if (editing) editing.blur(); // finish editing before the view moves
+      var oldScale = stage.scaleX();
+      var pointer = stage.getPointerPosition();
+      if (!pointer) return;
+
+      var anchor = {
+        x: (pointer.x - stage.x()) / oldScale,
+        y: (pointer.y - stage.y()) / oldScale
+      };
+      // Smooth zoom: the change scales with how far the wheel/trackpad moved.
+      const scaleBy = Math.exp(-e.evt.deltaY * 0.001);
+      let newScale = oldScale * scaleBy;
+      newScale = Math.min(3, Math.max(0.1, newScale));
+
+      stage.scale({ x: newScale, y: newScale });
+      stage.position({
+        x: pointer.x - anchor.x * newScale,
+        y: pointer.y - anchor.y * newScale
+      });
+      gridLayer.batchDraw();
+      scheduleSave();
+    });
+
+    window.addEventListener('resize', function () {
+      stage.width(window.innerWidth);
+      stage.height(window.innerHeight);
+      gridLayer.batchDraw();
+    });
+
+    // ---- Export Board: save stage.toJSON() as NoteS-Board.json ----
+    var exportBtn = document.getElementById('export-btn');
+    var exportStatus = document.getElementById('export-status');
+    var statusTimer = null;
+    var downloadsApi; // undefined = still loading, null = unavailable
+
+    function showStatus(text, isError) {
+      exportStatus.textContent = text;
+      exportStatus.className = isError ? 'error' : '';
+      clearTimeout(statusTimer);
+      statusTimer = setTimeout(function () { exportStatus.textContent = ''; }, isError ? 6000 : 3500);
+    }
+
+    if (window.claude && window.claude.use) {
+      window.claude.use('downloads').then(
+        function (d) { downloadsApi = d; },
+        function () { downloadsApi = null; }
+      );
+    } else {
+      downloadsApi = null;
+    }
+
+    exportBtn.addEventListener('click', async function () {
+      exportBtn.blur();
+      if (downloadsApi === undefined) {
+        try { downloadsApi = await window.claude.use('downloads'); }
+        catch (err) { downloadsApi = null; }
+      }
+      if (!downloadsApi) {
+        showStatus('Downloads are not available in this view.');
+        return;
+      }
+      try {
+        await downloadsApi.save({ filename: 'NoteS-Board.json', data: stage.toJSON() });
+        showStatus('Board exported.');
+      } catch (err) {
+        showStatus(err && err.code === 'declined' ? 'Export cancelled.' : 'Export failed.');
+      }
+    });
+
+    // ---- Import Board: load a saved NoteS-Board.json back onto the canvas ----
+    var importBtn = document.getElementById('import-btn');
+    var importInput = document.getElementById('import-input');
+
+    function isNum(v) { return typeof v === 'number' && isFinite(v); }
+
+    function loadBoard(text) {
+      var data = JSON.parse(text);
+      if (!data || data.className !== 'Stage' || !Array.isArray(data.children)) {
+        throw new Error('Not a Konva stage');
+      }
+
+      // Find the saved content layer (the grid and overlay layers are not restored).
+      var saved = null;
+      data.children.forEach(function (c) {
+        if (c && c.className === 'Layer' && c.attrs && c.attrs.id === 'content') saved = c;
+      });
+      if (!saved && data.children.length === 3) saved = data.children[1]; // older exports
+      if (!saved || saved.className !== 'Layer' || !Array.isArray(saved.children)) {
+        throw new Error('No content layer');
+      }
+
+      // Build every node first, so a bad file leaves the current board untouched.
+      var nodes = saved.children.map(function (c) {
+        if (!c || typeof c.className !== 'string') throw new Error('Bad node');
+        return Konva.Node.create(c);
+      });
+
+      // Replace the board contents. The grid layer is never touched.
+      if (editing) editing.blur();
+      layer.destroyChildren();
+      nodes.forEach(function (n) {
+        layer.add(n);
+        if (n.name() === 'note') {
+          wireNote(n);
+          highlight(n, false);
+          n.draggable(!spaceDown);
+        }
+      });
+      selected = [];
+      marquee.visible(false);
+
+      // Restore the saved view (position and zoom).
+      var a = data.attrs || {};
+      var sc = isNum(a.scaleX) ? Math.min(3, Math.max(0.1, a.scaleX)) : 1;
+      stage.scale({ x: sc, y: sc });
+      stage.position({ x: isNum(a.x) ? a.x : 0, y: isNum(a.y) ? a.y : 0 });
+
+      gridLayer.batchDraw();
+      layer.batchDraw();
+      overlayLayer.batchDraw();
+    }
+
+    importBtn.addEventListener('click', function () {
+      importBtn.blur();
+      importInput.click();
+    });
+
+    importInput.addEventListener('change', function () {
+      var file = importInput.files && importInput.files[0];
+      importInput.value = ''; // lets the same file be picked again
+      if (!file) return;
+      Promise.resolve()
+        .then(function () { return file.text(); })
+        .then(function (text) {
+          loadBoard(text);
+          scheduleSave();
+          showStatus('Board imported.');
+        })
+        .catch(function () {
+          showStatus('Import failed: that file is not a valid board.', true);
+        });
+    });
+
+    // ---- Notes: a white card (Rect) with editable text (Text) in a draggable Group ----
+    var NOTE_W = 220;
+    var NOTE_PAD = 12;
+    var NOTE_MIN_H = 120;
+    var NOTE_FONT = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+    var noteCount = 0;
+    var editing = null; // the open textarea, or null
+
+    function highlight(n, on) {
+      if (n.name() === 'note') {
+        var bg = n.findOne('.bg');
+        bg.stroke(on ? '#1c7ed6' : '#d1d5db');
+        bg.strokeWidth(on ? 2 : 1);
+      } else if (n.stroke) {
+        n.stroke(on ? '#1c7ed6' : '');
+      }
+    }
+
+    function setNotesDraggable(on) {
+      layer.find('.note').forEach(function (n) { n.draggable(on); });
+    }
+
+    // Grow the card to fit its text.
+    function fitNote(note) {
+      var text = note.findOne('.text');
+      note.findOne('.bg').height(Math.max(NOTE_MIN_H, text.height() + NOTE_PAD * 2));
+    }
+
+    function wireNote(note) {
+      note.off('dblclick dbltap');
+      note.on('dblclick dbltap', function () { editNote(note); });
+
+      // Remove the old corner X button from notes saved or exported before it was removed.
+      note.find('.del').forEach(function (d) { d.destroy(); });
+    }
+
+    function createNote() {
+      var c = toWorld({ x: stage.width() / 2, y: stage.height() / 2 });
+      var off = (noteCount % 6) * 24; // stagger so new notes don't hide each other
+      noteCount++;
+
+      var note = new Konva.Group({
+        name: 'note',
+        x: c.x - NOTE_W / 2 + off,
+        y: c.y - NOTE_MIN_H / 2 + off,
+        draggable: !spaceDown
+      });
+      note.add(new Konva.Rect({
+        name: 'bg',
+        width: NOTE_W,
+        height: NOTE_MIN_H,
+        fill: '#ffffff',
+        stroke: '#d1d5db',
+        strokeWidth: 1,
+        strokeScaleEnabled: false,
+        cornerRadius: 8,
+        shadowColor: '#000000',
+        shadowBlur: 10,
+        shadowOpacity: 0.12,
+        shadowOffsetY: 2
+      }));
+      note.add(new Konva.Text({
+        name: 'text',
+        x: NOTE_PAD,
+        y: NOTE_PAD,
+        width: NOTE_W - NOTE_PAD * 2,
+        text: 'New note',
+        fontSize: 16,
+        fontFamily: NOTE_FONT,
+        lineHeight: 1.4,
+        fill: '#1f2937'
+      }));
+      fitNote(note);
+      layer.add(note);
+      wireNote(note);
+      setSelection([note]);
+      layer.batchDraw();
+      scheduleSave();
+    }
+
+    // Double-click: put a textarea exactly over the note's text and type into it.
+    function editNote(note) {
+      if (editing) editing.blur();
+      var text = note.findOne('.text');
+      var bg = note.findOne('.bg');
+      var s = stage.scaleX();
+      var box = container.getBoundingClientRect();
+      var pos = text.getAbsolutePosition();
+
+      var ta = document.createElement('textarea');
+      ta.id = 'note-editor';
+      ta.value = text.text();
+      document.body.appendChild(ta);
+      editing = ta;
+      editingText = text;
+      text.hide();
+      layer.batchDraw();
+
+      function place() {
+        ta.style.left = (box.left + pos.x) + 'px';
+        ta.style.top = (box.top + pos.y) + 'px';
+        ta.style.width = (text.width() * s) + 'px';
+        ta.style.height = ((bg.height() - NOTE_PAD * 2) * s) + 'px';
+        ta.style.fontSize = (text.fontSize() * s) + 'px';
+      }
+      place();
+
+      ta.addEventListener('input', function () {
+        text.text(ta.value);
+        fitNote(note);
+        place();
+        layer.batchDraw();
+        scheduleSave();
+      });
+
+      ta.addEventListener('keydown', function (e) {
+        e.stopPropagation();
+        if (e.key === 'Escape') ta.blur();
+      });
+
+      ta.addEventListener('blur', function () {
+        if (editing !== ta) return;
+        editing = null;
+        editingText = null;
+        text.text(ta.value);
+        text.show();
+        fitNote(note);
+        ta.remove();
+        layer.batchDraw();
+        scheduleSave();
+      });
+
+      ta.focus();
+      ta.select();
+    }
+
+    document.getElementById('add-note-btn').addEventListener('click', function () {
+      this.blur();
+      createNote();
+    });
+
+    // ---- Deleting notes ----
+    function deleteNodes(nodes) {
+      if (!nodes.length) return;
+      if (editing) editing.blur();
+      nodes.forEach(function (n) { n.destroy(); });
+      selected = selected.filter(function (s) { return nodes.indexOf(s) === -1; });
+      container.style.cursor = spaceDown ? 'grab' : 'default';
+      layer.batchDraw();
+      saveNow(); // save right away, so a deleted note can't come back on refresh
+    }
+
+    window.addEventListener('keydown', function (e) {
+      if (e.key !== 'Delete' && e.key !== 'Backspace') return;
+      // Never delete while typing: a note's text box open, or focus in any text field.
+      var tag = e.target && e.target.tagName;
+      if (editing || tag === 'TEXTAREA' || tag === 'INPUT') return;
+      if (!selected.length) return; // nothing selected
+      e.preventDefault(); // Backspace must not navigate back
+      deleteNodes(selected.slice());
+    });
+
+    // ---- Autosave to localStorage, and restore on load ----
+    var STORAGE_KEY = 'notes-board-v1';
+    var saveTimer = null;
+    var saveWarned = false;
+    var editingText = null; // the Text node of the note being edited, if any
+
+    function saveNow() {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+      var json;
+      // A note being edited has its text node hidden: save it as visible.
+      if (editingText) editingText.show();
+      try { json = stage.toJSON(); }
+      finally { if (editingText) editingText.hide(); }
+      try {
+        localStorage.setItem(STORAGE_KEY, json);
+      } catch (err) {
+        if (!saveWarned) {
+          saveWarned = true;
+          showStatus('Autosave is unavailable in this browser.', true);
+        }
+      }
+    }
+
+    // Waits for a short pause so a drag or typing saves once, not on every event.
+    function scheduleSave() {
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(saveNow, 300);
+    }
+
+    stage.on('dragend', scheduleSave); // moving a note, or panning the canvas
+    window.addEventListener('pagehide', function () { if (saveTimer) saveNow(); });
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'hidden' && saveTimer) saveNow();
+    });
+
+    // Restore the last saved board, if there is one.
+    try {
+      var savedBoard = localStorage.getItem(STORAGE_KEY);
+      if (savedBoard) loadBoard(savedBoard);
+    } catch (err) {
+      // Nothing saved yet, unreadable data, or storage unavailable: start empty.
+    }
+  }
+</script>
+</body>
+</html>
